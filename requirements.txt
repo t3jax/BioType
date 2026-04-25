@@ -1,0 +1,29 @@
+# BioType — Python dependencies
+# Install with:  pip install -r requirements.txt
+
+# UI
+Pillow>=10.0.0
+
+# Keyboard monitoring
+pynput>=1.7.6
+
+# System tray
+pystray>=0.19.4
+
+# Desktop notifications
+plyer>=2.1.0
+
+# AI / ML
+scikit-learn>=1.4.0
+numpy>=1.26.0
+pandas>=2.2.0
+joblib>=1.3.0
+
+# Windows process inspection (activity_detector.py)
+pywin32>=306
+psutil>=5.9.0
+
+# UI Overhaul & Cloud
+customtkinter>=5.2.2
+supabase>=2.3.0
+python-dotenv>=1.0.0
