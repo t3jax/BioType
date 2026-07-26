@@ -97,11 +97,11 @@ Filename: "taskkill.exe"; Parameters: "/f /im {#MyAppExeName}"; \
 [UninstallDelete]
 ; Clean up generated model files on uninstall
 ; NOTE: We intentionally DO NOT delete data\biotype.db — user keeps their data
-Type: files;     Name: "{app}\data\if_model.joblib"
-Type: files;     Name: "{app}\data\if_scaler.joblib"
-Type: files;     Name: "{app}\data\rf_model.joblib"
-Type: files;     Name: "{app}\data\rf_scaler.joblib"
-Type: files;     Name: "{app}\data\baseline.joblib"
+Type: files;     Name: "{app}\data\if_model.pkl"
+Type: files;     Name: "{app}\data\if_scaler.pkl"
+Type: files;     Name: "{app}\data\rf_model.pkl"
+Type: files;     Name: "{app}\data\rf_scaler.pkl"
+Type: files;     Name: "{app}\data\baseline.pkl"
 Type: files;     Name: "{app}\data\model_meta.json"
 
 [Code]

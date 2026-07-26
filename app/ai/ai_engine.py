@@ -1,54 +1,34 @@
 """
-ai_engine.py — BioType v9
-===========================
-Accuracy improvements vs v8:
-
-1. DELTA FEATURES — RF now trains on *relative drift* from personal baseline,
-   not raw absolute values. "flight_time = 280ms" means nothing;
-   "flight_time is 35% above YOUR normal" is the real fatigue signal.
-
-2. LARGER SCORING WINDOW — 20 → 40 keystrokes. Reduces noise from single
-   accidental pauses, copy-pastes, phone distractions.
-
-3. EXPONENTIAL SMOOTHING on output score — eliminates score spiking.
-   Raw score smoothed with alpha=0.25 so it rises/falls gradually.
-
-4. PERSONAL BASELINE TRACKING — continuously updates rolling baseline of
-   YOUR normal typing during focused periods. Delta features computed
-   against this live personal baseline.
-
-5. DRIFT DETECTOR — measures how far you've drifted from YOUR calibration
-   baseline in the fatigue direction (slow/erratic/errors), not just
-   "is this window unusual" (which IF does blindly).
-
-6. LABEL BIAS CORRECTION — users systematically under-report fatigue.
-   Applies correction so "Okay" labels near high scores get reduced weight.
-
-7. GRADIENT BOOSTING instead of Random Forest — more accurate for small
-   datasets, handles 3-class imbalance better.
-
-8. COLD START HEURISTICS — universally-true rules used before personal
-   data accumulates (error spike, session age, late night, KPM drop).
+ai_engine.py — BioType ML Engine (Lightweight Version)
+======================================================
+This module processes typing and mouse features, manages the personal baseline,
+and scores user fatigue using the lightweight light_ml module.
+No dependencies on scikit-learn, numpy, pandas, or joblib.
 """
 
 import threading
 import time
 import os
+import pickle
 from pathlib import Path
 from typing import Optional
 from collections import deque
-import joblib
+
+# Import lightweight ML classes from our custom package
+from app.ai.light_ml import IsolationForest, StandardScaler, GradientBoostingClassifier
 
 CALIBRATION_TARGET = 500
-WINDOW_SIZE        = 40        # was 20 — doubled for noise reduction
+WINDOW_SIZE        = 40
 MOUSE_BUFFER_SIZE  = 30
+
 DATA_DIR           = Path(os.getenv('APPDATA', os.path.expanduser('~'))) / 'BioType' / 'data'
-IF_MODEL           = DATA_DIR / "if_model.joblib"
-IF_SCALER          = DATA_DIR / "if_scaler.joblib"
-RF_MODEL           = DATA_DIR / "rf_model.joblib"
-RF_SCALER          = DATA_DIR / "rf_scaler.joblib"
-BASELINE_FILE      = DATA_DIR / "baseline.joblib"
-CALIBRATION_PROGRESS = DATA_DIR / "calibration_progress.joblib"
+IF_MODEL           = DATA_DIR / "if_model.pkl"
+IF_SCALER          = DATA_DIR / "if_scaler.pkl"
+RF_MODEL           = DATA_DIR / "rf_model.pkl"
+RF_SCALER          = DATA_DIR / "rf_scaler.pkl"
+BASELINE_FILE      = DATA_DIR / "baseline.pkl"
+CALIBRATION_PROGRESS = DATA_DIR / "calibration_progress.pkl"
+
 RF_MIN_LABELS      = 15
 
 N_BASE     = 14
@@ -56,8 +36,8 @@ N_DELTA    = 14
 N_TEMPORAL = 7
 N_FEATURES = N_BASE + N_DELTA + N_TEMPORAL   # = 35
 
-SMOOTH_ALPHA = 0.18         # More gradual rise - was 0.25
-SMOOTH_ALPHA_FALL = 0.12    # Gentler fall - was 0.25 * 0.6 = 0.15
+SMOOTH_ALPHA = 0.18
+SMOOTH_ALPHA_FALL = 0.12
 
 COLD_START_WEIGHTS = {
     "session_age_60plus": 0.15,
@@ -127,7 +107,6 @@ class PersonalBaseline:
             if not self.is_ready() or len(base_vec) == 0:
                 return {"drift_detected": False, "reason": "insufficient_data"}
 
-            # Key metrics to check for major changes
             key_metrics = ["kmp", "mean_dwell", "error_rate"]
             major_changes = []
 
@@ -140,7 +119,6 @@ class PersonalBaseline:
                 std = max(self.stds.get(name, 1.0), 0.001)
                 z_score = abs(v - mean) / std
 
-                # Detect major improvement/change (>2.5 std deviations)
                 if z_score > 2.5:
                     change_type = "faster" if name == "kmp" and v > mean else "different"
                     major_changes.append({
@@ -149,7 +127,6 @@ class PersonalBaseline:
                         "change": change_type
                     })
 
-            # Suggest recalibration if multiple major changes detected
             drift_detected = len(major_changes) >= 2
             return {
                 "drift_detected": drift_detected,
@@ -201,8 +178,6 @@ class FatigueEngine:
     def set_context_engine(self, ctx):
         self._context_engine = ctx
 
-    # ── Properties ────────────────────────────────────────────────────────
-
     @property
     def anomaly_score(self):
         with self._model_lock: return self._smoothed_score
@@ -231,16 +206,10 @@ class FatigueEngine:
         with self._model_lock: self._label_count = n
 
     def set_carry_score(self, score: float):
-        """
-        Force the smoothed score to a specific value (carry-over from gaming).
-        Ensures work scoring resumes from the correct baseline rather than 0.
-        """
         with self._model_lock:
             v = float(max(0.0, min(1.0, score)))
             self._smoothed_score = v
             self._anomaly_score  = v
-
-    # ── Mouse ──────────────────────────────────────────────────────────────
 
     def add_mouse_event(self, event_dict: dict):
         etype = event_dict.get("event_type"); val = event_dict.get("value", 0.0)
@@ -251,15 +220,11 @@ class FatigueEngine:
     # ── Calibration ────────────────────────────────────────────────────────
 
     def start_calibration(self):
-        # Try to restore any existing calibration progress first
         progress_restored = self.load_calibration_progress()
-
         if not progress_restored:
             with self._calib_lock:
                 self._calib_buffer.clear()
                 self._is_calibrating = True; self._is_calibrated = False
-        # If progress was restored, we're already in calibrating state
-
         with self._model_lock:
             self._anomaly_score = 0.0; self._smoothed_score = 0.0
 
@@ -267,13 +232,11 @@ class FatigueEngine:
         if self._context_engine:
             self._context_engine.add_event(event_dict)
 
-        # Gaming mode — freeze score, skip all scoring and baseline updates
         if self._context_engine and self._context_engine.is_gaming:
             self._was_gaming = True
             with self._model_lock:
                 return self._smoothed_score
 
-        # Exiting gaming — clear stale buffer so gaming data doesn't affect scores
         if getattr(self, '_was_gaming', False):
             self._was_gaming = False
             with self._monitor_lock:
@@ -286,7 +249,6 @@ class FatigueEngine:
             with self._calib_lock:
                 self._calib_buffer.append(event_dict); count = len(self._calib_buffer)
 
-            # Save progress every 25 events to prevent loss on crash/close
             if count % 25 == 0:
                 self.save_calibration_progress()
 
@@ -324,17 +286,11 @@ class FatigueEngine:
 
     def _if_train_worker(self, data: list):
         try:
-            import numpy as np
-            import pandas as pd
-            from sklearn.ensemble import IsolationForest
-            from sklearn.preprocessing import StandardScaler
-
-            df       = pd.DataFrame(data)
-            features = self._extract_features_rolling(df, data)
+            features = self._extract_features_rolling(data)
             if len(features) < 10:
                 with self._calib_lock: self._is_calibrating = False; return
 
-            X_base = np.array([f[:N_BASE] for f in features], dtype=np.float32)
+            X_base = [f[:N_BASE] for f in features]
             scaler = StandardScaler()
             X_sc   = scaler.fit_transform(X_base)
             model  = IsolationForest(n_estimators=150, contamination=0.05,
@@ -352,18 +308,20 @@ class FatigueEngine:
                 self._calib_buffer.clear()
 
             DATA_DIR.mkdir(parents=True, exist_ok=True)
-            joblib.dump(model,  IF_MODEL,  compress=3)
-            joblib.dump(scaler, IF_SCALER, compress=3)
-            joblib.dump(self._baseline.to_dict(), BASELINE_FILE, compress=3)
+            with open(IF_MODEL, "wb") as f_out:
+                pickle.dump(model, f_out)
+            with open(IF_SCALER, "wb") as f_out:
+                pickle.dump(scaler, f_out)
+            with open(BASELINE_FILE, "wb") as f_out:
+                pickle.dump(self._baseline.to_dict(), f_out)
 
-            # Clear calibration progress since we're now calibrated
             self._clear_calibration_progress()
 
         except Exception as e:
             print(f"[BioType] IF error: {e}")
             with self._calib_lock: self._is_calibrating = False
 
-    # ── RF / Gradient Boosting Training ────────────────────────────────────
+    # ── RF Training ────────────────────────────────────────────────────────
 
     def train_rf(self, labels_data: list):
         t = threading.Thread(target=self._rf_train_worker, args=(labels_data,),
@@ -372,10 +330,6 @@ class FatigueEngine:
 
     def _rf_train_worker(self, labels_data: list):
         try:
-            import numpy as np
-            from sklearn.ensemble import GradientBoostingClassifier
-            from sklearn.preprocessing import StandardScaler
-
             valid = [d for d in labels_data if d.get("features")]
             if len(valid) < RF_MIN_LABELS: return
 
@@ -394,44 +348,33 @@ class FatigueEngine:
                 else:
                     adjusted_weights.append(w)
 
-            X_raw = np.array(raw_features, dtype=np.float32)
-            y     = np.array(labels)
-            w_arr = np.array(adjusted_weights, dtype=np.float32)
-
-            if X_raw.shape[1] < N_FEATURES:
-                pad   = np.zeros((X_raw.shape[0], N_FEATURES - X_raw.shape[1]), dtype=np.float32)
-                X_raw = np.hstack([X_raw, pad])
-            else:
-                X_raw = X_raw[:, :N_FEATURES]
-
-            # Features already include base + delta + temporal (35 columns total)
-            # No need to recompute deltas - they were computed at label capture time
-            X_full = X_raw
+            # Ensure all feature vectors are padded or truncated to N_FEATURES
+            X_full = []
+            for feat in raw_features:
+                if len(feat) < N_FEATURES:
+                    feat = feat + [0.0] * (N_FEATURES - len(feat))
+                else:
+                    feat = feat[:N_FEATURES]
+                X_full.append(feat)
 
             scaler = StandardScaler()
             X_sc   = scaler.fit_transform(X_full)
 
             model = GradientBoostingClassifier(
-                n_estimators=100, learning_rate=0.08,
-                max_depth=3, min_samples_leaf=2,
-                random_state=42, subsample=0.8,
+                n_estimators=25, max_depth=4,
+                min_samples_leaf=2, random_state=42,
+                learning_rate=0.08, subsample=0.8,
             )
-            model.fit(X_sc, y, sample_weight=w_arr)
-
-            if len(valid) >= 30:
-                try:
-                    from sklearn.model_selection import cross_val_score
-                    cv = cross_val_score(model, X_sc, y, cv=3, scoring="accuracy")
-                    print(f"[BioType] GB cross-val: {cv.mean():.1%} ± {cv.std():.1%}")
-                except Exception:
-                    pass
+            model.fit(X_sc, labels, sample_weight=adjusted_weights)
 
             with self._model_lock:
                 self._rf_model = model; self._rf_scaler = scaler; self._rf_active = True
 
             DATA_DIR.mkdir(parents=True, exist_ok=True)
-            joblib.dump(model,  RF_MODEL,  compress=3)
-            joblib.dump(scaler, RF_SCALER, compress=3)
+            with open(RF_MODEL, "wb") as f_out:
+                pickle.dump(model, f_out)
+            with open(RF_SCALER, "wb") as f_out:
+                pickle.dump(scaler, f_out)
             print(f"[BioType] Gradient Boosting trained on {len(labels)} labels.")
 
         except Exception as e:
@@ -457,13 +400,11 @@ class FatigueEngine:
         with self._model_lock:
             self._last_features = full_vec
 
-        import numpy as np
-
         # IF score (base features only)
         if_score = 0.0
         if if_model is not None and if_scaler is not None:
             try:
-                X_if     = if_scaler.transform(np.array([base_vec[:N_BASE]], dtype=np.float32))
+                X_if     = if_scaler.transform([base_vec[:N_BASE]])
                 raw_if   = if_model.decision_function(X_if)[0]
                 if_score = float(1.0 - min(max((raw_if + 0.5) / 1.0, 0.0), 1.0))
                 if self._context_engine:
@@ -489,13 +430,13 @@ class FatigueEngine:
         rf_score = 0.0
         if rf_active and rf_model is not None and rf_scaler is not None:
             try:
-                arr      = np.array([full_vec], dtype=np.float32)
-                expected = rf_scaler.n_features_in_ if hasattr(rf_scaler, 'n_features_in_') else arr.shape[1]
-                if arr.shape[1] < expected:
-                    arr = np.hstack([arr, np.zeros((1, expected - arr.shape[1]), dtype=np.float32)])
-                elif arr.shape[1] > expected:
-                    arr = arr[:, :expected]
-                proba   = rf_model.predict_proba(rf_scaler.transform(arr))[0]
+                arr      = list(full_vec)
+                expected = rf_scaler.n_features_in_ if hasattr(rf_scaler, 'n_features_in_') else len(arr)
+                if len(arr) < expected:
+                    arr = arr + [0.0] * (expected - len(arr))
+                else:
+                    arr = arr[:expected]
+                proba   = rf_model.predict_proba(rf_scaler.transform([arr]))[0]
                 classes = rf_model.classes_
                 rf_score = sum((cls / 2.0) * proba[i] for i, cls in enumerate(classes))
             except Exception:
@@ -516,7 +457,6 @@ class FatigueEngine:
 
         score = float(max(0.0, min(1.0, score)))
 
-        # Periodic drift checking (every ~100 score calculations)
         if hasattr(self, '_score_count'):
             self._score_count += 1
         else:
@@ -547,10 +487,8 @@ class FatigueEngine:
         if kpm > 0:
             self._session_kpm_history.append(kpm)
 
-        # Use sliding percentile instead of just first 5 readings for more accurate peak detection
         if len(self._session_kpm_history) > 10:
             sorted_kpm = sorted(self._session_kpm_history, reverse=True)
-            # Use 80th percentile as "personal peak" (top 20% of observed KPM values)
             peak_idx = max(1, len(sorted_kpm) // 5)
             peak_kpm = sorted_kpm[peak_idx - 1]
             if peak_kpm > 0:
@@ -561,38 +499,17 @@ class FatigueEngine:
 
     # ── Feature extraction ─────────────────────────────────────────────────
 
-    def _extract_features_rolling(self, df, raw_data: list) -> list:
-        df     = df[df["flight_time"] >= 0].reset_index(drop=True)
+    def _extract_features_rolling(self, raw_data: list) -> list:
+        valid = [e for e in raw_data if e.get("flight_time", -1) >= 0]
         result = []
-        for i in range(WINDOW_SIZE, len(df) + 1):
-            base = self._window_to_feature_pd(df.iloc[i-WINDOW_SIZE:i])
+        for i in range(WINDOW_SIZE, len(valid) + 1):
+            sub_window = valid[i-WINDOW_SIZE:i]
+            base = self._window_to_feature_fast(sub_window)
+            if base is None:
+                continue
             temporal = self._context_engine.get_temporal().as_list() if self._context_engine else [0.0] * N_TEMPORAL
             result.append(base + temporal)
         return result
-
-    def _window_to_feature_pd(self, window) -> list:
-        import numpy as np
-        import pandas as pd
-        dwell  = window["dwell_time"]; flight = window["flight_time"]; ts = window["timestamp"]
-        md, sd = float(dwell.mean()), float(dwell.std(ddof=0))
-        mf, sf = float(flight.mean()), float(flight.std(ddof=0))
-        dur    = ts.iloc[-1] - ts.iloc[0]; n = len(window)
-        kpm    = (n / dur * 60) if dur > 0 else 0.0
-        dr     = float(dwell.max() - dwell.min()); cv = (sd / md) if md > 0 else 0.0
-        ef     = window.get("error_flag",    pd.Series([0] * n)); er = float(ef.mean())
-        mx = cr = 0
-        for v in ef: cr = cr + 1 if v else 0; mx = max(mx, cr)
-        eb     = mx / WINDOW_SIZE
-        pf     = window.get("pause_flag",    pd.Series([0] * n))
-        pdur   = window.get("pause_duration", pd.Series([0.0] * n))
-        pr     = float(pf.mean())
-        only   = pdur[pdur > 0]; mpd = float(only.mean()) if len(only) > 0 else 0.0
-        if np.isnan(mpd): mpd = 0.0
-        mf2    = window.get("modifier_flag", pd.Series([0] * n)); mr = float(mf2.mean())
-        with self._mouse_lock:
-            ci = list(self._click_intervals); cv2 = list(self._cursor_velocities)
-        mc = sum(ci) / len(ci) if ci else 0.0; mv = sum(cv2) / len(cv2) if cv2 else 0.0
-        return [md, sd, mf, sf, kpm, dr, cv, er, eb, pr, mpd, mr, mc, mv]
 
     def _window_to_feature_fast(self, snapshot: list) -> Optional[list]:
         valid   = [e for e in snapshot if e.get("flight_time", -1) >= 0]
@@ -605,16 +522,21 @@ class FatigueEngine:
         pdurs   = [e.get("pause_duration", 0.0) for e in valid]
         mods    = [e.get("modifier_flag", 0)    for e in valid]
         n       = len(dwells)
+        
         md      = sum(dwells) / n
         sd      = (sum((x - md) ** 2 for x in dwells) / n) ** 0.5
         mf      = sum(flights) / n
         sf      = (sum((x - mf) ** 2 for x in flights) / n) ** 0.5
-        dur     = ts[-1] - ts[0]; kpm = (n / dur * 60) if dur > 0 else 0.0
-        dr      = max(dwells) - min(dwells); cv = (sd / md) if md > 0 else 0.0
+        
+        dur     = ts[-1] - ts[0]
+        kpm     = (n / dur * 60) if dur > 0 else 0.0
+        dr      = max(dwells) - min(dwells)
+        cv      = (sd / md) if md > 0 else 0.0
         er      = sum(errors) / n
-        # Apply editing mode multiplier from context engine
+        
         if self._context_engine:
             er *= self._context_engine.get_error_rate_multiplier()
+            
         mx = cr = 0
         for v in errors: cr = cr + 1 if v else 0; mx = max(mx, cr)
         eb      = mx / WINDOW_SIZE
@@ -622,9 +544,12 @@ class FatigueEngine:
         pd_pos  = [pdurs[i] for i in range(n) if pauses[i]]
         mpd     = sum(pd_pos) / len(pd_pos) if pd_pos else 0.0
         mr      = sum(mods) / n
+        
         with self._mouse_lock:
             ci = list(self._click_intervals); cv2 = list(self._cursor_velocities)
-        mc = sum(ci) / len(ci) if ci else 0.0; mv = sum(cv2) / len(cv2) if cv2 else 0.0
+            
+        mc = sum(ci) / len(ci) if ci else 0.0
+        mv = sum(cv2) / len(cv2) if cv2 else 0.0
         return [md, sd, mf, sf, kpm, dr, cv, er, eb, pr, mpd, mr, mc, mv]
 
     # ── Persistence ────────────────────────────────────────────────────────
@@ -634,10 +559,12 @@ class FatigueEngine:
         if IF_MODEL.exists() and IF_SCALER.exists():
             try:
                 with self._model_lock:
-                    scaler = joblib.load(IF_SCALER)
+                    with open(IF_SCALER, "rb") as f_in:
+                        scaler = pickle.load(f_in)
                     if hasattr(scaler, 'n_features_in_') and scaler.n_features_in_ != N_BASE:
                         raise ValueError(f"Stale IF scaler: {scaler.n_features_in_} features, need {N_BASE}")
-                    self._if_model  = joblib.load(IF_MODEL)
+                    with open(IF_MODEL, "rb") as f_in:
+                        self._if_model  = pickle.load(f_in)
                     self._if_scaler = scaler
                 with self._calib_lock:
                     self._is_calibrated = True
@@ -655,7 +582,8 @@ class FatigueEngine:
 
         if BASELINE_FILE.exists():
             try:
-                self._baseline.from_dict(joblib.load(BASELINE_FILE))
+                with open(BASELINE_FILE, "rb") as f_in:
+                    self._baseline.from_dict(pickle.load(f_in))
                 print(f"[BioType] Personal baseline loaded ({self._baseline._n} samples).")
             except Exception as e:
                 print(f"[BioType] Baseline load failed: {e}")
@@ -663,8 +591,10 @@ class FatigueEngine:
         if RF_MODEL.exists() and RF_SCALER.exists():
             try:
                 with self._model_lock:
-                    self._rf_model  = joblib.load(RF_MODEL)
-                    self._rf_scaler = joblib.load(RF_SCALER)
+                    with open(RF_MODEL, "rb") as f_in:
+                        self._rf_model  = pickle.load(f_in)
+                    with open(RF_SCALER, "rb") as f_in:
+                        self._rf_scaler = pickle.load(f_in)
                     self._rf_active = True
             except Exception as e:
                 print(f"[BioType] Discarding RF model ({e}).")
@@ -677,7 +607,6 @@ class FatigueEngine:
         return loaded
 
     def save_calibration_progress(self):
-        """Save current calibration progress to disk."""
         with self._calib_lock:
             if self._is_calibrating and self._calib_buffer:
                 try:
@@ -687,23 +616,22 @@ class FatigueEngine:
                         'is_calibrating': self._is_calibrating,
                         'timestamp': time.time()
                     }
-                    joblib.dump(progress_data, CALIBRATION_PROGRESS, compress=3)
+                    with open(CALIBRATION_PROGRESS, "wb") as f_out:
+                        pickle.dump(progress_data, f_out)
                     print(f"[BioType] Calibration progress saved: {len(self._calib_buffer)}/500")
                 except Exception as e:
                     print(f"[BioType] Failed to save calibration progress: {e}")
 
     def load_calibration_progress(self) -> bool:
-        """Load calibration progress from disk if available."""
         if not CALIBRATION_PROGRESS.exists():
             return False
-
         try:
-            progress_data = joblib.load(CALIBRATION_PROGRESS)
+            with open(CALIBRATION_PROGRESS, "rb") as f_in:
+                progress_data = pickle.load(f_in)
             buffer = progress_data.get('buffer', [])
             was_calibrating = progress_data.get('is_calibrating', False)
             timestamp = progress_data.get('timestamp', 0)
 
-            # Only restore if saved recently (within 24 hours) and was actually calibrating
             if was_calibrating and buffer and (time.time() - timestamp) < 86400:
                 with self._calib_lock:
                     self._calib_buffer.clear()
@@ -715,12 +643,10 @@ class FatigueEngine:
         except Exception as e:
             print(f"[BioType] Failed to load calibration progress: {e}")
 
-        # Clear stale progress file
         self._clear_calibration_progress()
         return False
 
     def _clear_calibration_progress(self):
-        """Remove calibration progress file."""
         try:
             if CALIBRATION_PROGRESS.exists():
                 CALIBRATION_PROGRESS.unlink()
@@ -728,22 +654,15 @@ class FatigueEngine:
             pass
 
     def check_typing_evolution(self, base_vec: list) -> dict:
-        """Check if user's typing has evolved significantly."""
         return self._baseline.check_major_drift(base_vec)
 
     def should_suggest_recalibration(self) -> bool:
-        """Check if recalibration should be suggested based on recent drift."""
         return hasattr(self, '_last_drift_check') and self._last_drift_check.get('drift_detected', False)
 
     def get_performance_summary(self) -> dict:
-        """Get current performance vs baseline for user feedback."""
         if not self._baseline.is_ready():
             return {"ready": False, "message": "Baseline still learning your patterns..."}
-
-        # Calculate current vs baseline metrics
         summary = {"ready": True, "baseline_samples": self._baseline._n}
-
-        # Get key metrics from baseline
         if self._baseline.means:
             kpm_baseline = self._baseline.means.get('kpm', 0)
             error_baseline = self._baseline.means.get('error_rate', 0)
@@ -751,22 +670,17 @@ class FatigueEngine:
                 "baseline_kpm": round(kpm_baseline, 1),
                 "baseline_error_rate": round(error_baseline * 100, 2)
             })
-
         return summary
 
     def soft_reset(self):
-        """Reset session data while preserving calibration and trained models."""
-        # Only clear session-specific buffers, keep calibration and models
         with self._monitor_lock: self._monitor_buffer.clear()
         with self._mouse_lock:
             self._click_intervals.clear(); self._cursor_velocities.clear()
         self._session_kpm_history.clear()
-        # Reset scores but keep models loaded
         with self._model_lock:
             self._anomaly_score = 0.0; self._smoothed_score = 0.0
 
     def reset(self):
-        """Complete reset - clears calibration, models, and all session data."""
         with self._calib_lock:
             self._calib_buffer.clear(); self._is_calibrated = self._is_calibrating = False
         with self._model_lock:

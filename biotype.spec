@@ -1,8 +1,7 @@
-# biotype.spec — PyInstaller build config for BioType
-# Place this file in D:\BioType_v8\
+# biotype.spec — PyInstaller build config for BioType (Optimized)
 # Run with:  pyinstaller biotype.spec
 
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import collect_data_files
 import sys
 
 block_cipher = None
@@ -16,25 +15,10 @@ a = Analysis(
         ('app/*.py', 'app'),
         # Include data folder placeholder (actual data written at runtime)
         ('data/.gitkeep', 'data'),
-        # Include any assets if you add an icon later
-        # ('assets/icon.ico', 'assets'),
     ],
     hiddenimports=[
-        # sklearn internals PyInstaller misses
-        'sklearn.ensemble._forest',
-        'sklearn.ensemble._gb',
-        'sklearn.ensemble._gradient_boosting',
-        'sklearn.tree._classes',
-        'sklearn.tree._tree',
-        'sklearn.utils._cython_blas',
-        'sklearn.utils._weight_vector',
-        'sklearn.neighbors._dist_metrics',
-        'sklearn.utils.sparsetools',
-        'sklearn.utils._typedefs',
-        # joblib
-        'joblib.externals.loky.backend.managers',
         # pynput Windows backend
-        'pynput.mouse._win32',
+        'pynput.keyboard._win32',
         'pynput.mouse._win32',
         'pynput.keyboard._base',
         'pynput.mouse._base',
@@ -55,26 +39,27 @@ a = Analysis(
         # tkinter
         'tkinter',
         'tkinter.ttk',
-        # pandas / numpy internals
-        'pandas._libs.tslibs.timedeltas',
-        'pandas._libs.tslibs.np_datetime',
-        'pandas._libs.tslibs.nattype',
-        'pandas._libs.tslibs.offsets',
-        'pandas._libs.tslibs.timestamps',
+        # wmi
+        'wmi',
     ],
     hookspath=[],
     runtime_hooks=[],
     excludes=[
-        # Things we definitely don't need — reduces .exe size
+        # Things we definitely don't need — reduces .exe size significantly
         'matplotlib',
         'IPython',
         'jupyter',
         'PyQt5',
         'PyQt6',
         'wx',
-        'PIL.ImageTk',   # keep PIL but drop Tk image support (not needed)
+        'PIL.ImageTk',
         'test',
         'unittest',
+        'numpy',
+        'pandas',
+        'scipy',
+        'sklearn',
+        'joblib',
     ],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
@@ -95,7 +80,6 @@ exe = EXE(
     strip=False,
     upx=True,           # compress — reduces size ~30%
     console=False,      # NO console window — runs silently in tray
-    # icon='assets/icon.ico',   # uncomment once you have an icon
 )
 
 coll = COLLECT(

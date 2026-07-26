@@ -23,18 +23,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from app.core.biotype_app import BioTypeApp
 from app.core.auth_manager import AuthManager
-from app.ui.auth_ui import AuthUI
 
 def main():
     """Main entry point."""
     auth = AuthManager()
-    
-    def start_main_app():
-        app = BioTypeApp(auth_manager=auth)
-        app.run()
-        
-    auth_ui = AuthUI(auth_manager=auth, on_login_success=start_main_app)
-    auth_ui.run()
+    app = BioTypeApp(auth_manager=auth)
+    app.run()
 
 
 if __name__ == "__main__":

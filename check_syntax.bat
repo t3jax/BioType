@@ -32,6 +32,13 @@ if %errorlevel% equ 0 (
     echo FAIL: app\ai\ai_engine.py
 )
 
+python -m py_compile app\ai\light_ml.py
+if %errorlevel% equ 0 (
+    echo PASS: app\ai\light_ml.py
+) else (
+    echo FAIL: app\ai\light_ml.py
+)
+
 python -m py_compile app\core\biotype_app.py
 if %errorlevel% equ 0 (
     echo PASS: app\core\biotype_app.py

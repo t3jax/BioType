@@ -51,3 +51,24 @@ class AuthManager:
             except Exception:
                 pass
         self.session = None
+
+    def get_profile(self):
+        if not self.is_authenticated:
+            return {}
+        try:
+            res = self.supabase.auth.get_user()
+            if res and res.user:
+                return res.user.user_metadata or {}
+        except Exception:
+            pass
+        return {}
+
+    def update_profile(self, data: dict):
+        if not self.is_authenticated:
+            return False
+        try:
+            self.supabase.auth.update_user({"data": data})
+            return True
+        except Exception as e:
+            print(f"[AuthManager] Profile Update Error: {e}")
+            return False

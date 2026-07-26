@@ -69,6 +69,8 @@ class BioTypeApp:
         self._capture = KeystrokeCapture(on_event=self._on_keystroke_event)
         self._mouse   = MouseCapture(on_event=self._on_mouse_event)
         self._gui     = BioTypeGUI(
+            auth_manager=self._auth,
+            on_login_success=self.start_app_engines,
             on_start_calibration=self._start_calibration,
             on_start_monitoring =self._start_monitoring,
             on_reset            =self._reset,
@@ -95,6 +97,10 @@ class BioTypeApp:
         # Wire up GUI functions
         self._gui._export_labels_csv  = self._db.export_labels_csv
         self._gui.set_is_calibrating_func(lambda: self._engine.is_calibrating)
+        self._gui._test_checkin_callback = self._trigger_manual_checkin
+        
+        self._gui._get_profile = self._auth.get_profile
+        self._gui._update_profile = self._auth.update_profile
         
         # Apply initial settings from DB
         self._apply_settings_to_components()
@@ -107,6 +113,7 @@ class BioTypeApp:
 
         self._mode            = "idle"
         self._running         = False
+        self._engines_started = False
         self._pending_checkin = {}
         self._keystroke_count = 0
         self._score_log_tick  = 0
@@ -130,6 +137,10 @@ class BioTypeApp:
 
     def run(self):
         self._running = True
+        self._gui.run()
+        self._shutdown()
+
+    def start_app_engines(self):
         if self._engine.load_model():
             self._gui.set_monitor_btn_state(True)
             self._start_monitoring()
@@ -167,31 +178,31 @@ class BioTypeApp:
 
         # First-run: prompt user to enable launch-at-login
         self._maybe_prompt_startup()
-
-        self._gui.run()
-        self._shutdown()
+        self._engines_started = True
 
     def _shutdown(self):
         self._running = False
-        if self._mode == "monitoring":
-            # Persist current fatigue score for next launch
-            self._db.set_setting("last_score", str(round(self._last_score, 4)))
-            self._db.set_setting("last_score_time", str(time.time()))
-            self._db.end_session(self._keystroke_count)
-            self._gui.log("⏹️  MONITORING STOPPED - app shutting down")
+        if self._engines_started:
+            if self._mode == "monitoring":
+                # Persist current fatigue score for next launch
+                self._db.set_setting("last_score", str(round(self._last_score, 4)))
+                self._db.set_setting("last_score_time", str(time.time()))
+                self._db.end_session(self._keystroke_count)
+                self._gui.log("⏹️  MONITORING STOPPED - app shutting down")
 
-        # Save calibration progress if in progress
-        if self._engine.is_calibrating:
-            self._engine.save_calibration_progress()
+            # Save calibration progress if in progress
+            if self._engine.is_calibrating:
+                self._engine.save_calibration_progress()
 
-        self._intervention.restore_brightness()  # ensure brightness restored on exit
-        self._presence.stop()
-        self._pause.stop()
-        self._activity.stop()
-        self._capture.stop()
-        self._mouse.stop()
-        self._tray.stop_tray()
-        self._labels.stop()
+            self._intervention.restore_brightness()  # ensure brightness restored on exit
+            self._presence.stop()
+            self._pause.stop()
+            self._activity.stop()
+            self._capture.stop()
+            self._mouse.stop()
+            self._tray.stop_tray()
+            self._labels.stop()
+
         self._db.stop()
 
     def _quit(self):
@@ -547,6 +558,12 @@ class BioTypeApp:
         self._gui.log("Brightness restored manually")
 
     # ── Check-in ───────────────────────────────────────────────────────────────
+
+    def _trigger_manual_checkin(self):
+        """Manually trigger a check-in popup for testing."""
+        with self._buf_lock:
+            features = list(self._engine.last_features) if hasattr(self._engine, 'last_features') and self._engine.last_features else [0.0] * 35
+        self._on_checkin_needed("manual_test", getattr(self._engine, 'anomaly_score', 0.0), features)
 
     def _on_checkin_needed(self, trigger, score, features):
         """Called from LabelCollector or break_resume — may be on any thread."""

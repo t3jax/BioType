@@ -2,9 +2,10 @@
 gui.py  --  BioType v8
 """
 
-import math, time, tkinter as tk
+import math, time, tkinter as tk, base64, io
 from tkinter import ttk, filedialog, messagebox
 from typing import Callable, Optional
+from PIL import Image, ImageTk
 
 # ── Palette ───────────────────────────────────────────────────────────────────
 BG        = "#05050A"
@@ -787,7 +788,9 @@ class FlyoutCard:
 
 # ── BioTypeGUI — main window ──────────────────────────────────────────────────
 class BioTypeGUI:
-    def __init__(self, on_start_calibration, on_start_monitoring, on_reset, on_quit):
+    def __init__(self, auth_manager, on_login_success, on_start_calibration, on_start_monitoring, on_reset, on_quit):
+        self._auth_manager = auth_manager
+        self._cb_login_success = on_login_success
         self._cb_calib   = on_start_calibration
         self._cb_monitor = on_start_monitoring
         self._cb_reset   = on_reset
@@ -837,8 +840,143 @@ class BioTypeGUI:
         self._calib_var  = tk.StringVar(value="0 / 500")
         self._cells      = {}
 
+        # Check if auth needed
+        if self._auth_manager and self._auth_manager.is_configured and not self._auth_manager.is_authenticated:
+            self._build_auth_screen()
+        else:
+            self._build()
+            self._flyout = FlyoutCard(self._root, on_open_main=self.show)
+            if self._cb_login_success:
+                self._root.after(100, self._cb_login_success)
+
+    def _build_auth_screen(self):
+        # Set geometry to 400x520 and make it non-resizable
+        self._root.geometry("400x520")
+        self._root.resizable(False, False)
+        # Center the window
+        sw = self._root.winfo_screenwidth()
+        sh = self._root.winfo_screenheight()
+        self._root.geometry(f"400x520+{(sw-400)//2}+{(sh-520)//2}")
+        
+        # Build the auth UI inside a frame
+        self._auth_frame = tk.Frame(self._root, bg=BG)
+        self._auth_frame.pack(fill="both", expand=True)
+        
+        # Title
+        tk.Label(self._auth_frame, text="BIOTYPE", bg=BG, fg=CYAN,
+                 font=(_UI, 24, "bold")).pack(pady=(40, 5))
+        tk.Label(self._auth_frame, text="Cognitive Fatigue Monitor", bg=BG, fg=TEXT2,
+                 font=(_UI, 10, "italic")).pack(pady=(0, 20))
+                 
+        # Inner frame for form
+        form = tk.Frame(self._auth_frame, bg=SURF, bd=1, relief="flat", highlightthickness=1,
+                        highlightbackground=BORDER, highlightcolor=BORDER)
+        form.pack(pady=10, padx=30, fill="both", expand=True)
+        
+        # Mode selector
+        self._auth_mode = "login"
+        self._mode_frame = tk.Frame(form, bg=SURF)
+        self._mode_frame.pack(pady=20)
+        
+        self._lbl_login_tab = tk.Label(self._mode_frame, text="LOGIN", bg=SURF, fg=CYAN,
+                                       font=(_UI, 12, "bold"), cursor="hand2")
+        self._lbl_login_tab.pack(side="left", padx=20)
+        self._lbl_login_tab.bind("<Button-1>", lambda e: self._set_auth_mode("login"))
+        
+        self._lbl_signup_tab = tk.Label(self._mode_frame, text="SIGN UP", bg=SURF, fg=TEXT2,
+                                        font=(_UI, 12, "bold"), cursor="hand2")
+        self._lbl_signup_tab.pack(side="left", padx=20)
+        self._lbl_signup_tab.bind("<Button-1>", lambda e: self._set_auth_mode("signup"))
+        
+        # Email field
+        tk.Label(form, text="EMAIL ADDRESS", bg=SURF, fg=TEXT3,
+                 font=(_MONO, 8, "bold")).pack(anchor="w", padx=25, pady=(10, 2))
+        self._entry_email = tk.Entry(form, bg=SURF2, fg=TEXT1, insertbackground=TEXT1,
+                                     font=(_UI, 11), bd=0, highlightthickness=1,
+                                     highlightbackground=BORDER, highlightcolor=CYAN)
+        self._entry_email.pack(fill="x", padx=25, ipady=6)
+        
+        # Password field
+        tk.Label(form, text="PASSWORD", bg=SURF, fg=TEXT3,
+                 font=(_MONO, 8, "bold")).pack(anchor="w", padx=25, pady=(15, 2))
+        self._entry_password = tk.Entry(form, show="*", bg=SURF2, fg=TEXT1, insertbackground=TEXT1,
+                                        font=(_UI, 11), bd=0, highlightthickness=1,
+                                        highlightbackground=BORDER, highlightcolor=CYAN)
+        self._entry_password.pack(fill="x", padx=25, ipady=6)
+        
+        # Submit Button
+        self._btn_submit = _mkbtn(form, "  SIGN IN  ", self._submit_auth, primary=True)
+        self._btn_submit.pack(fill="x", padx=25, pady=25)
+        
+        # Continue offline link
+        self._lbl_offline = tk.Label(form, text="Continue Offline", bg=SURF, fg=TEXT2,
+                                     font=(_UI, 9, "underline"), cursor="hand2")
+        self._lbl_offline.pack(pady=(0, 10))
+        self._lbl_offline.bind("<Button-1>", lambda e: self._complete_auth_transition())
+        
+        # Error/Status Label
+        self._lbl_auth_error = tk.Label(form, text="", bg=SURF, fg=CRIMSON, font=(_UI, 9), wraplength=300)
+        self._lbl_auth_error.pack(pady=5)
+
+    def _set_auth_mode(self, mode):
+        self._auth_mode = mode
+        if mode == "login":
+            self._lbl_login_tab.config(fg=CYAN)
+            self._lbl_signup_tab.config(fg=TEXT2)
+            self._btn_submit.config(text="  SIGN IN  ")
+        else:
+            self._lbl_login_tab.config(fg=TEXT2)
+            self._lbl_signup_tab.config(fg=CYAN)
+            self._btn_submit.config(text="  CREATE ACCOUNT  ")
+        self._lbl_auth_error.config(text="")
+
+    def _submit_auth(self):
+        email = self._entry_email.get().strip()
+        password = self._entry_password.get()
+        
+        if not email or not password:
+            self._lbl_auth_error.config(text="Please fill in all fields", fg=CRIMSON)
+            return
+            
+        self._btn_submit.config(state="disabled", text="PROCESSING...")
+        self._root.update()
+        
+        try:
+            if self._auth_mode == "login":
+                res = self._auth_manager.log_in(email, password)
+            else:
+                res = self._auth_manager.sign_up(email, password)
+        except Exception as e:
+            res = {"error": str(e)}
+            
+        if res.get("error"):
+            error_msg = res["error"]
+            if "Invalid login credentials" in str(error_msg):
+                self._lbl_auth_error.config(text="Invalid credentials", fg=CRIMSON)
+            else:
+                self._lbl_auth_error.config(text=str(error_msg), fg=CRIMSON)
+            self._btn_submit.config(state="normal", text="  SIGN IN  " if self._auth_mode == "login" else "  CREATE ACCOUNT  ")
+        else:
+            self._lbl_auth_error.config(text="Success!", fg=GREEN)
+            self._root.after(800, self._complete_auth_transition)
+
+    def _complete_auth_transition(self):
+        if hasattr(self, "_auth_frame"):
+            self._auth_frame.destroy()
+            
+        # Reset window properties to dashboard size
+        self._root.resizable(True, True)
+        self._root.geometry(f"{MAIN_W}x{MAIN_H}")
+        # Center the window
+        sw = self._root.winfo_screenwidth()
+        sh = self._root.winfo_screenheight()
+        self._root.geometry(f"{MAIN_W}x{MAIN_H}+{(sw-MAIN_W)//2}+{(sh-MAIN_H)//2}")
+        
         self._build()
         self._flyout = FlyoutCard(self._root, on_open_main=self.show)
+        
+        if self._cb_login_success:
+            self._cb_login_success()
 
     # ── Build ─────────────────────────────────────────────────────────────────
 
@@ -1010,7 +1148,7 @@ class BioTypeGUI:
 
         self._tabs = {}; self._tab_frames = {}
 
-        for t_id, t_name in [("metrics","METRICS"), ("history","HISTORY"), ("settings","SETTINGS")]:
+        for t_id, t_name in [("metrics","METRICS"), ("history","HISTORY"), ("settings","SETTINGS"), ("profile", "PROFILE")]:
             btn = tk.Label(tab_bar, text=t_name, bg=SURF, fg=TEXT2,
                            font=(_UI,10,"bold"), padx=22, cursor="hand2")
             btn.pack(side="left", fill="y")
@@ -1021,6 +1159,7 @@ class BioTypeGUI:
         self._tab_frames["metrics"]  = self._build_metrics_tab(content)
         self._tab_frames["history"]  = self._build_history_tab(content)
         self._tab_frames["settings"] = self._build_settings_tab(content)
+        self._tab_frames["profile"]  = self._build_profile_tab(content)
         self._switch_tab("metrics")
 
     def _switch_tab(self, tid):
@@ -1031,6 +1170,7 @@ class BioTypeGUI:
             else:        b.config(fg=TEXT2, bg=SURF)
         if tid == "history":  self._root.after(80, self._refresh_history)
         if tid == "settings": self._root.after(80, self._refresh_settings)
+        if tid == "profile":  self._root.after(80, self._refresh_profile)
 
     def _build_metrics_tab(self, parent):
         f = tk.Frame(parent, bg=BG)
@@ -1252,7 +1392,8 @@ class BioTypeGUI:
 
         exp_row = tk.Frame(d_inner, bg=SURF2); exp_row.pack(fill="x")
         _mkbtn(exp_row, "\u2B07  EXPORT SCORES CSV", self._do_export_scores, small=True).pack(side="left", padx=(0, 8))
-        _mkbtn(exp_row, "\u2B07  EXPORT LABELS CSV", self._do_export_labels, small=True).pack(side="left")
+        _mkbtn(exp_row, "\u2B07  EXPORT LABELS CSV", self._do_export_labels, small=True).pack(side="left", padx=(0, 8))
+        _mkbtn(exp_row, "\u25B6  TRIGGER TEST CHECK-IN", self._trigger_test_checkin, small=True, primary=True).pack(side="left")
 
         self._export_status = tk.Label(d_inner, text="", bg=SURF2, fg=GREEN, font=(_MONO, 8))
         self._export_status.pack(anchor="w", pady=(8, 0))
@@ -1414,6 +1555,14 @@ class BioTypeGUI:
             self.log(f"Exported labels CSV → {saved}")
         except Exception as e:
             self._show_export_msg(f"Export failed: {e}", CRIMSON)
+
+    def _trigger_test_checkin(self):
+        """Trigger a manual test check-in popup."""
+        if hasattr(self, "_test_checkin_callback") and self._test_checkin_callback:
+            self._test_checkin_callback()
+            self._show_export_msg("✓  Test Check-In Triggered!")
+        else:
+            self._show_export_msg("Test Check-In Callback not configured.", CRIMSON)
 
     def _show_export_msg(self, msg, colour=GREEN):
         if hasattr(self, "_export_status"):
@@ -1716,8 +1865,12 @@ class BioTypeGUI:
 
     def run(self):
         self._root.update_idletasks()
-        sw = self._root.winfo_screenwidth(); sh = self._root.winfo_screenheight()
-        self._root.geometry(f"{MAIN_W}x{MAIN_H}+{(sw-MAIN_W)//2}+{(sh-MAIN_H)//2}")
+        if hasattr(self, "_auth_frame") and self._auth_frame.winfo_exists():
+            sw = self._root.winfo_screenwidth(); sh = self._root.winfo_screenheight()
+            self._root.geometry(f"400x520+{(sw-400)//2}+{(sh-520)//2}")
+        else:
+            sw = self._root.winfo_screenwidth(); sh = self._root.winfo_screenheight()
+            self._root.geometry(f"{MAIN_W}x{MAIN_H}+{(sw-MAIN_W)//2}+{(sh-MAIN_H)//2}")
         self._root.mainloop()
 
     def destroy(self):
@@ -1758,4 +1911,118 @@ class BioTypeGUI:
             self._root.iconbitmap(icon_path)
         except Exception:
             pass  # Fail silently if icon generation doesn't work
+
+    # ── Profile Tab ──────────────────────────────────────────────────────────
+
+    def _build_profile_tab(self, parent):
+        f = tk.Frame(parent, bg=BG)
+        
+        # Header
+        tk.Label(f, text="USER PROFILE & CLOUD SYNC", bg=BG, fg=TEXT2,
+                 font=(_MONO, 9, "bold")).pack(anchor="w", padx=18, pady=(14, 6))
+        
+        inner = tk.Frame(f, bg=SURF2)
+        inner.pack(fill="both", expand=True, padx=14, pady=(0, 14))
+        tk.Frame(inner, bg=CYAN, height=1).pack(fill="x")
+        
+        # Content frame
+        content = tk.Frame(inner, bg=SURF2)
+        content.pack(expand=True, fill="both", pady=20)
+        
+        # Avatar Section
+        self._avatar_canvas = tk.Canvas(content, width=128, height=128, bg=SURF3, bd=0, highlightthickness=0)
+        self._avatar_canvas.pack(pady=15)
+        self._avatar_canvas.create_text(64, 64, text="NO AVATAR", fill=TEXT3, font=(_UI, 10))
+        
+        btn_upload = _mkbtn(content, "\u21E7 UPLOAD PICTURE", self._upload_avatar, small=True)
+        btn_upload.pack(pady=(0, 20))
+        
+        # Fields Section
+        fields_f = tk.Frame(content, bg=SURF2)
+        fields_f.pack(pady=10)
+        
+        tk.Label(fields_f, text="FULL NAME", bg=SURF2, fg=TEXT3, font=(_MONO, 8, "bold")).grid(row=0, column=0, sticky="w", pady=(0, 5), padx=5)
+        self._entry_name = tk.Entry(fields_f, bg=SURF3, fg=TEXT1, font=(_UI, 11), insertbackground=TEXT1, relief="flat", width=30)
+        self._entry_name.grid(row=1, column=0, ipady=5, padx=5, pady=(0, 15))
+        
+        tk.Label(fields_f, text="BIO / JOB TITLE", bg=SURF2, fg=TEXT3, font=(_MONO, 8, "bold")).grid(row=2, column=0, sticky="w", pady=(0, 5), padx=5)
+        self._entry_bio = tk.Entry(fields_f, bg=SURF3, fg=TEXT1, font=(_UI, 11), insertbackground=TEXT1, relief="flat", width=30)
+        self._entry_bio.grid(row=3, column=0, ipady=5, padx=5, pady=(0, 20))
+        
+        # Save Section
+        self._btn_save_prof = _mkbtn(content, "\u2714 SAVE TO CLOUD", self._save_profile, primary=True)
+        self._btn_save_prof.pack(pady=10)
+        
+        self._lbl_prof_status = tk.Label(content, text="", bg=SURF2, fg=GREEN, font=(_UI, 9))
+        self._lbl_prof_status.pack()
+        
+        self._b64_avatar = None
+        self._tk_avatar = None  # keep reference
+        return f
+
+    def _refresh_profile(self):
+        if hasattr(self, '_get_profile') and self._get_profile:
+            meta = self._get_profile()
+            if meta:
+                self._entry_name.delete(0, 'end')
+                self._entry_bio.delete(0, 'end')
+                
+                if "full_name" in meta: self._entry_name.insert(0, meta["full_name"])
+                if "bio" in meta:       self._entry_bio.insert(0, meta["bio"])
+                
+                if "avatar_b64" in meta:
+                    self._b64_avatar = meta["avatar_b64"]
+                    self._render_avatar(self._b64_avatar)
+
+    def _render_avatar(self, b64_str):
+        try:
+            img_data = base64.b64decode(b64_str)
+            img = Image.open(io.BytesIO(img_data))
+            self._tk_avatar = ImageTk.PhotoImage(img)
+            self._avatar_canvas.delete("all")
+            self._avatar_canvas.create_image(64, 64, image=self._tk_avatar)
+        except Exception:
+            pass
+
+    def _upload_avatar(self):
+        path = filedialog.askopenfilename(filetypes=[("Image Files", "*.png;*.jpg;*.jpeg;*.bmp")])
+        if not path: return
+        try:
+            img = Image.open(path)
+            w, h = img.size
+            s = min(w, h)
+            img = img.crop(((w-s)//2, (h-s)//2, (w+s)//2, (h+s)//2))
+            img = img.resize((128, 128), Image.Resampling.LANCZOS)
+            
+            buffered = io.BytesIO()
+            # Convert to RGB if saving as JPEG
+            if img.mode != 'RGB': img = img.convert('RGB')
+            img.save(buffered, format="JPEG", quality=80)
+            self._b64_avatar = base64.b64encode(buffered.getvalue()).decode("utf-8")
+            self._render_avatar(self._b64_avatar)
+        except Exception as e:
+            self._lbl_prof_status.config(text=f"Image load error: {e}", fg=CRIMSON)
+
+    def _save_profile(self):
+        if not hasattr(self, '_update_profile') or not self._update_profile:
+            return
+            
+        data = {
+            "full_name": self._entry_name.get(),
+            "bio": self._entry_bio.get()
+        }
+        if self._b64_avatar:
+            data["avatar_b64"] = self._b64_avatar
+            
+        self._btn_save_prof.config(text="SAVING...", state="disabled")
+        self._root.update()
+        
+        success = self._update_profile(data)
+        
+        self._btn_save_prof.config(text="\u2714 SAVE TO CLOUD", state="normal")
+        if success:
+            self._lbl_prof_status.config(text="Profile synchronized seamlessly.", fg=GREEN)
+            self._root.after(3000, lambda: self._lbl_prof_status.config(text=""))
+        else:
+            self._lbl_prof_status.config(text="Cloud sync failed.", fg=CRIMSON)
 
